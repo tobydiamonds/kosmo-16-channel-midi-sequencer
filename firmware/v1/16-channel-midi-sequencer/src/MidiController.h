@@ -60,7 +60,7 @@ public:
     return instance;
   }
 
-  // Opens Serial2 and starts the USB host.c:\Users\tobyd\OneDrive\Workspaces\kosmo\kosmo 16 channel sequencer\firmware\v1\16-channel-midi-sequencer\src\machines\Machine.h
+  // Opens Serial2 and starts the USB host.
   void Begin() {
     Serial2.begin(MIDI_BAUD);
     usbHost.begin();
@@ -69,7 +69,61 @@ public:
   // Services the USB host. Call this function from loop() each time.
   void Update() {
     usbHost.Task();
+    PollDin();
   }
+
+  // =======================================================================================
+  // MIDI input — note entry
+  // =======================================================================================
+  // DIN IN carries note entry. The operator holds a step button and strikes a key.
+  // This class parses the port and holds the note-on messages in a queue. UI drains the
+  // queue and gives each note to the machine of the selected channel.
+  // MIDI IN is not a clock source and it is not a thru.
+  //
+  // ⚠️ The USB host devices are NOT read for note entry. Only DIN IN is.
+
+  // One note-on from the input port. The channel is 1 to 16.
+  struct NoteIn {
+    uint8_t channel;
+    uint8_t note;
+    uint8_t velocity;
+  };
+
+  // Takes the oldest note-on out of the queue. Returns false when the queue is empty.
+  bool ReadNoteOn(NoteIn &out) {
+    if (_noteInCount == 0) return false;
+    out = _noteIn[_noteInHead];
+    _noteInHead = (uint8_t)((_noteInHead + 1) % NOTE_IN_QUEUE);
+    _noteInCount--;
+    return true;
+  }
+
+  // Drops every note-on that is still in the queue.
+  void ClearNoteIn() { _noteInHead = 0; _noteInCount = 0; }
+
+  // The count of note-on messages that this class has read from DIN IN since boot.
+  // A keyboard that plays with no effect on a step still raises this number, so it splits
+  // a dead input port from a gesture that UI did not accept.
+  uint32_t NoteInTotal() const { return _noteInTotal; }
+
+  // The count of note-on messages that the queue dropped because it was full.
+  uint16_t NoteInOverflows() const { return _noteInOverflows; }
+
+  // ---- the raw input monitor ---------------------------------------------------------------
+  // The monitor prints every byte that arrives on DIN IN. Use it when no note reaches a step.
+  // It answers the first question, which is whether ANY byte crosses the opto.
+  //
+  // What the output tells you:
+  //   Nothing at all        — no signal reaches Teensy pin 7, or the line sits idle HIGH.
+  //   FE every ~300 ms      — active sensing. The whole input chain WORKS with no key pressed.
+  //   A flood of 00 or F8   — the line sits LOW. The opto output or the DIN polarity is wrong.
+  //   9n nn vv              — a note-on. The port and the parser are both good.
+  void SetRawMonitor(bool on) { _rawMonitor = on; }
+  bool RawMonitor() const     { return _rawMonitor; }
+
+  // The count of bytes read from DIN IN since boot, of every kind.
+  // This number stays at 0 when the hardware path is broken, whatever a keyboard sends.
+  uint32_t RawInBytes() const { return _rawInBytes; }
 
   // The channel is 1 to 16. The note is 0 to 127. The velocity is 0 to 127.
   void SendNoteOn(uint8_t channel, uint8_t note, uint8_t velocity) {
@@ -177,6 +231,99 @@ private:
 
   // True after a Pause() and before the next Start() or Stop().
   bool _paused = false;
+
+  // ---- the DIN input parser --------------------------------------------------------------
+  // PollDin() reads every byte that waits on Serial2 and finds the note-on messages.
+  // It keeps the running status, which a keyboard uses to send a stream of notes with no
+  // repeated status byte.
+  //
+  // A note-on with a velocity of 0 is a note-off on the wire. Note entry needs the key
+  // strikes only, so this parser drops it.
+
+  static const uint8_t NOTE_IN_QUEUE = 8;
+
+  // Returns the count of data bytes that one status byte needs.
+  static uint8_t dataBytesFor(uint8_t status) {
+    switch (status & 0xF0) {
+      case 0xC0: return 1;   // Program change
+      case 0xD0: return 1;   // Channel pressure
+      default:   return 2;   // Note off, note on, poly pressure, CC, pitch bend
+    }
+  }
+
+  void PollDin() {
+    while (Serial2.available() > 0) {
+      const uint8_t b = (uint8_t)Serial2.read();
+      _rawInBytes++;
+      if (_rawMonitor) printInByte(b);
+
+      // 0xF8 to 0xFF are the real-time messages. They can arrive between the bytes of
+      // another message and they must not touch the running status.
+      if (b >= 0xF8) continue;
+
+      if (b & 0x80) {
+        // 0xF0 to 0xF7 are the system common messages. They cancel the running status.
+        if (b >= 0xF0) { _inStatus = 0; _inCount = 0; continue; }
+        _inStatus = b;
+        _inCount  = 0;
+        continue;
+      }
+
+      if (_inStatus == 0) continue;        // A data byte with no status before it
+
+      _inData[_inCount++] = b;
+      if (_inCount < dataBytesFor(_inStatus)) continue;
+      _inCount = 0;
+
+      if ((_inStatus & 0xF0) != MIDI_NOTE_ON) continue;
+      if (_inData[1] == 0) continue;       // A velocity of 0 is a note-off
+
+      if (_rawMonitor) {
+        Serial.print(F("   note on  ch="));
+        Serial.print((_inStatus & 0x0F) + 1);
+        Serial.print(F(" note="));
+        Serial.print(_inData[0]);
+        Serial.print(F(" vel="));
+        Serial.print(_inData[1]);
+      }
+      pushNoteIn((uint8_t)((_inStatus & 0x0F) + 1), _inData[0], _inData[1]);
+    }
+  }
+
+  // Adds one note-on to the queue. A full queue drops the note and counts it.
+  void pushNoteIn(uint8_t channel, uint8_t note, uint8_t velocity) {
+    _noteInTotal++;
+    if (_noteInCount >= NOTE_IN_QUEUE) { _noteInOverflows++; return; }
+    const uint8_t tail = (uint8_t)((_noteInHead + _noteInCount) % NOTE_IN_QUEUE);
+    _noteIn[tail].channel  = channel;
+    _noteIn[tail].note     = note;
+    _noteIn[tail].velocity = velocity;
+    _noteInCount++;
+  }
+
+  NoteIn   _noteIn[NOTE_IN_QUEUE] = {};
+  uint8_t  _noteInHead      = 0;
+  uint8_t  _noteInCount     = 0;
+  uint16_t _noteInOverflows = 0;
+  uint32_t _noteInTotal     = 0;
+
+  uint8_t _inStatus   = 0;    // The running status, or 0 for none
+  uint8_t _inCount    = 0;    // Data bytes taken for the current message
+  uint8_t _inData[2]  = {};
+
+  uint32_t _rawInBytes = 0;
+  bool     _rawMonitor = false;
+
+  // Prints one received byte. A status byte starts a new line.
+  void printInByte(uint8_t b) {
+    if (b & 0x80) {
+      Serial.println();
+      Serial.print(F("IN "));
+    }
+    if (b < 0x10) Serial.print('0');
+    Serial.print(b, HEX);
+    Serial.print(' ');
+  }
 
   void sendRealTime(uint8_t status) {
     Serial2.write(status);

@@ -1,125 +1,27 @@
 #ifndef UI_h
 #define UI_h
 
-// UI reads the 160 panel buttons. It also sets the 160 RGB LEDs.
+// UI drives the front panel and it holds the panel logic.
 // The panel has 10 fins. Each fin has 16 buttons, 16 RGB LEDs, two 74HC165 and one MAX7219.
 // A panel index is row x 16 + column. Column 0 is at the left. Row 0 is slot 1.
-// Status: this module compiles. No person has tested it on hardware.
 //
-// UI is an object. The sketch makes one instance and gives it to each machine.
-// A machine then receives the button events that it needs. See UiListener below.
+// UI owns:
+//   - the 160 buttons, the debounce and the long press
+//   - the 160 RGB LEDs
+//   - the selected channel
+//   - the mode of each channel, Play or Edit
+//   - the mute state of each channel
+//   - the channel select LED row and the channel state LED row
+//   - the 16 machines, and the call into the machine of the selected channel
+//
+// UI sends the step buttons to the machine of the selected channel. It sends them only
+// when a channel is selected. UI handles the channel select row and the channel state row
+// itself, so those two rows work with no channel selected.
 
 #include <Arduino.h>
-
-// ---- button roles -----------------------------------------------------------------------
-// The UI diagram shows this type as BUTTON. This file calls it ButtonType.
-enum class ButtonType : uint8_t {
-  ChannelSelectButton = 0,
-  ChannelEditButton   = 1,
-  StepButton          = 2,
-};
-
-// One entry in the list of held buttons.
-struct PressedButton {
-  uint8_t    realIndex;   // Panel index, 0 to 159
-  ButtonType type;
-  uint8_t    index;       // Role index. 0 to 15 for select and edit. 0 to 127 for step
-};
-
-// The panel stores a maximum of ten held buttons. A person has ten fingers.
-static const uint8_t UI_MAX_PRESSED = 10;
-
-// This class shows the buttons that the operator holds down.
-// UI removes the released button before it calls the listener.
-// Therefore the listener sees only the other buttons.
-class PressedButtons {
-public:
-  PressedButtons(const PressedButton *list, uint8_t count) : _list(list), _count(count) {}
-
-  // Returns true if the operator holds down one or more other buttons.
-  bool any() const { return _count > 0; }
-
-  // Returns the held button if the operator holds exactly one. If not, returns nullptr.
-  const PressedButton *single() const { return _count == 1 ? &_list[0] : nullptr; }
-
-  // The UI diagram gives only any() and single(). The two functions below are additions.
-  // They read the same list. Gestures that use three fingers need them.
-  uint8_t count() const { return _count; }
-  const PressedButton *at(uint8_t i) const { return i < _count ? &_list[i] : nullptr; }
-
-private:
-  const PressedButton *_list;
-  uint8_t              _count;
-};
-
-// ---- colours ----------------------------------------------------------------------------
-// Three-bit codes in the order 0bBGR. Both bring-up test sketches use the same code.
-// An LED gives seven colours. It cannot give orange.
-// One digit-register bit for each SEG line.
-// The MAX7219 no-decode order is D7=DP, D6=A, D5=B, and continues to D0=G.
-static const uint8_t SEG_BIT[8] = { 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01, 0x80 };
-
-enum Colour : uint8_t {
-  COL_OFF = 0, COL_RED = 1, COL_GREEN = 2, COL_YELLOW = 3,
-  COL_BLUE = 4, COL_MAGENTA = 5, COL_CYAN = 6, COL_WHITE = 7,
-};
-
-// ---- the listener interface --------------------------------------------------------------
-// A machine inherits this class and overrides the handlers that it needs.
-// Each handler runs when the operator RELEASES the button.
-// The held buttons give a gesture its meaning, and that list is complete only when the
-// operator lifts the last finger.
-//
-// WARNING: a UI holds ONE listener. The panel has 16 channels and each channel has its own
-// machine, so 16 machines cannot each hold the events at the same time.
-// The shell must call SetListener() again when the selected channel changes.
-// The machines doc gives the shell this duty. See docs/16-channel-sequencer-machines.md,
-// section Input ownership.
-class UiListener {
-public:
-  virtual ~UiListener() {}
-
-  // channelIndex is 0 to 15. pressed holds the other buttons that the operator still holds.
-  virtual void OnChannelSelectorButtonPressed(uint8_t channelIndex,
-                                              const PressedButtons &pressed) {
-    (void)channelIndex; (void)pressed;
-  }
-
-  // UI calls this handler only for the edit button of the selected channel.
-  virtual void OnChannelEditButtonPressed(uint8_t channelIndex,
-                                          const PressedButtons &pressed) {
-    (void)channelIndex; (void)pressed;
-  }
-
-  // channelIndex is the selected channel. It is -1 until the operator releases a channel
-  // select button one time. stepIndex is 0 to 127.
-  virtual void OnStepButtonPressed(int8_t channelIndex, uint8_t stepIndex,
-                                   const PressedButtons &pressed) {
-    (void)channelIndex; (void)stepIndex; (void)pressed;
-  }
-
-  // ---- long press, as an event ------------------------------------------------------------
-  // UI calls one of these handlers one time, at LONG_PRESS_MS, while the button is still
-  // down. The button then emits NO press on its release.
-  // An example from the user manual: a long press of the yellow button of channel 1 selects
-  // the channel and puts it in programming mode. A second long press leaves that mode.
-  // Source: docs/16-channel-sequencer-machines.md, section The generic layer.
-
-  virtual void OnChannelSelectorButtonLongPressed(uint8_t channelIndex,
-                                                  const PressedButtons &pressed) {
-    (void)channelIndex; (void)pressed;
-  }
-
-  virtual void OnChannelEditButtonLongPressed(uint8_t channelIndex,
-                                              const PressedButtons &pressed) {
-    (void)channelIndex; (void)pressed;
-  }
-
-  virtual void OnStepButtonLongPressed(int8_t channelIndex, uint8_t stepIndex,
-                                       const PressedButtons &pressed) {
-    (void)channelIndex; (void)stepIndex; (void)pressed;
-  }
-};
+#include "PanelTypes.h"
+#include "models/Channel.h"
+#include "machines/Machine.h"
 
 class UI {
 public:
@@ -156,9 +58,16 @@ public:
   // No net name shows this. The PCB geometry is the only source.
   static constexpr bool PANEL_LEFT_IS_HIGH_REF = true;
 
-  // The hold time that makes a press a long press. The machines doc fixes this value.
-  // Source: docs/16-channel-sequencer-machines.md, section The generic layer.
+  // The hold time that makes a press a long press.
   static constexpr uint32_t LONG_PRESS_MS = 3000;
+
+  // The blink period of the channel select LED of a channel in Edit mode.
+  static constexpr uint32_t BLINK_MS = 250;
+
+  // How long the channel select LED shows the flash of a note-on. 60 ms is shorter than a
+  // 16th note at 120 BPM, which is 125 ms, so two steps give two separate flashes.
+  // ❓ No document gives this value.
+  static constexpr uint32_t NOTE_FLASH_MICROS = 60000;
 
   // =======================================================================================
   // Index arithmetic. These functions are static, so a caller needs no instance.
@@ -220,9 +129,16 @@ public:
     memset(_settle, 0, sizeof(_settle));
     memset(_downAt, 0, sizeof(_downAt));
     memset(_longPressed, 0, sizeof(_longPressed));
+    memset(_consumed, 0, sizeof(_consumed));
     _pressedCount = 0;
     _selectedChannelIndex = -1;
     _lastPoll = millis();
+
+    for (uint8_t i = 0; i < CHANNELS; i++) {
+      _machines[i]      = nullptr;
+      _selectPainted[i] = 0xFF;   // 0xFF forces the first paint
+      _statePainted[i]  = 0xFF;
+    }
 
     InitMaxChain();
 
@@ -232,41 +148,143 @@ public:
     ReadButtonsRaw(_stable);
   }
 
-  // Update() reads the chain. It then calls OnButtonPress() or OnButtonRelease().
-  // Call Update() from loop() each time. It reads the chain one time each POLL_MS.
-  void Update() {
-    const uint32_t now = millis();
-    if (now - _lastPoll < POLL_MS) return;
-    _lastPoll = now;
-
-    uint16_t raw[ROWS];
-    ReadButtonsRaw(raw);
-
-    for (uint8_t row = 0; row < ROWS; row++) {
-      for (uint8_t btn = 0; btn < COLS; btn++) {
-        const bool live = (raw[row]     >> btn) & 1;
-        const bool acc  = (_stable[row] >> btn) & 1;
-        if (live == acc) { _settle[row][btn] = 0; continue; }
-        if (++_settle[row][btn] < DEBOUNCE_SAMPLES) continue;
-        _settle[row][btn] = 0;
-
-        _stable[row] ^= ((uint16_t)1 << btn);
-
-        const uint8_t index = indexOf(row, btnToColumn(btn));
-        if (live) OnButtonPress(index);
-        else      OnButtonRelease(index);
-      }
-    }
-    ScanLongPress(now);
+  // Gives one machine to one channel. The caller owns the machine object and the caller
+  // calls Create() on it before this function.
+  void AttachMachine(uint8_t channelIndex, Machines::Machine &machine) {
+    if (channelIndex >= CHANNELS) return;
+    _machines[channelIndex] = &machine;
   }
 
-  // =======================================================================================
-  // The listener
-  // =======================================================================================
+  // Gives every button event to one monitor. The monitor reads the events and it does not
+  // change them. Pass nullptr to stop. The monitor sees the selection before the event
+  // changes it.
+  void SetMonitor(UiMonitor *monitor) { _monitor = monitor; }
 
-  // Gives the button events to one object. Pass nullptr to stop the events.
-  void SetListener(UiListener *listener) { _listener = listener; }
-  UiListener *Listener() const           { return _listener; }
+  // =======================================================================================
+  // The clock
+  // =======================================================================================
+  // The clock source calls Pulse() 24 times for each quarter note. UI gives the pulse to
+  // ALL 16 machines, because a channel sends MIDI also when it is not the selected channel.
+
+  void Pulse() {
+    const uint32_t nowMicros = micros();
+    if (_lastPulseMicros != 0) {
+      const uint32_t gap = nowMicros - _lastPulseMicros;
+      // Keep a plausible reading only. The range 2,000 to 200,000 us covers 12 BPM to
+      // 1250 BPM, so a first pulse, a long block or a resume from pause cannot set it.
+      if (gap > 2000 && gap < 200000) _pulseIntervalMicros = gap;
+    }
+    _lastPulseMicros = nowMicros;
+
+    for (uint8_t i = 0; i < CHANNELS; i++) {
+      if (_machines[i] != nullptr) _machines[i]->Pulse();
+    }
+  }
+
+  // The measured time between two clock pulses. A machine needs it for the gate length,
+  // because LENGTH is a fraction of a step interval and not a count of pulses.
+  // The value is 20,833 us until the first two pulses arrive, which is 120 BPM.
+  uint32_t PulseIntervalMicros() const { return _pulseIntervalMicros; }
+
+  // ---- note entry ------------------------------------------------------------------------
+  // The gesture is: hold a step button and strike a key on the MIDI IN port. The channel
+  // must be in Edit mode. The note goes to the machine of the selected channel.
+  //
+  // UI marks the held step button as USED, so its release does not toggle the step. Without
+  // that, releasing the button would switch off the step that the notes just switched on.
+  //
+  // ⚠️ UI accepts a note on ANY MIDI channel. The operator has already named the target by
+  // holding a step button, so the MidiInChannel field of the channel is not tested.
+  // ❓ No document gives a rule for this. Live recording, which has no held button, will
+  // need that field.
+  void PollNoteEntry() {
+    Midi::MidiController::NoteIn in;
+    while (Midi::MidiController::Instance().ReadNoteOn(in)) {
+      if (_selectedChannelIndex < 0) continue;
+
+      Machines::Machine *m = _machines[_selectedChannelIndex];
+      if (m == nullptr) continue;
+      if (m->Mode != Machines::MachineMode::Edit) continue;
+
+      const int16_t step = HeldStepIndex();
+      if (step < 0) continue;
+
+      m->OnNoteEntry((uint8_t)step, in.note, in.velocity);
+      MarkConsumedIndex((uint8_t)(IDX_STEP + step));
+    }
+  }
+
+  // The step button that the operator pressed last and still holds. Returns -1 for none.
+  int16_t HeldStepIndex() const {
+    for (int8_t i = (int8_t)_pressedCount - 1; i >= 0; i--) {
+      if (_pressed[i].type == ButtonType::StepButton) return (int16_t)_pressed[i].index;
+    }
+    return -1;
+  }
+
+  // Returns every track to step 1 and sends a note-off for each sounding note.
+  // A transport stop and the RESET jack both need this.
+  void ResetSequences() {
+    for (uint8_t i = 0; i < CHANNELS; i++) {
+      if (_machines[i] != nullptr) _machines[i]->Reset();
+    }
+    _lastPulseMicros = 0;
+  }
+
+  // Sends a note-off for each sounding note on every channel. The step counters stay.
+  void FlushAllNotes() {
+    for (uint8_t i = 0; i < CHANNELS; i++) {
+      if (_machines[i] != nullptr) _machines[i]->FlushNotes();
+    }
+  }
+
+  // Update() reads the buttons, paints the two control rows and runs the machine of the
+  // selected channel. Call it from loop() each time. It reads the buttons one time each
+  // POLL_MS.
+  void Update() {
+    const uint32_t now = millis();
+
+    if (now - _lastPoll >= POLL_MS) {
+      _lastPoll = now;
+
+      uint16_t raw[ROWS];
+      ReadButtonsRaw(raw);
+
+      for (uint8_t row = 0; row < ROWS; row++) {
+        for (uint8_t btn = 0; btn < COLS; btn++) {
+          const bool live = (raw[row]     >> btn) & 1;
+          const bool acc  = (_stable[row] >> btn) & 1;
+          if (live == acc) { _settle[row][btn] = 0; continue; }
+          if (++_settle[row][btn] < DEBOUNCE_SAMPLES) continue;
+          _settle[row][btn] = 0;
+
+          _stable[row] ^= ((uint16_t)1 << btn);
+
+          const uint8_t index = indexOf(row, btnToColumn(btn));
+          if (live) OnButtonPress(index);
+          else      OnButtonRelease(index);
+        }
+      }
+      ScanLongPress(now);
+    }
+
+    // Note entry. The operator holds a step button and strikes a key on MIDI IN.
+    PollNoteEntry();
+
+    // Every machine services its own note scheduler, because a note-off falls due
+    // whether or not its channel is selected.
+    const uint32_t nowMicros = micros();
+    for (uint8_t i = 0; i < CHANNELS; i++) {
+      if (_machines[i] != nullptr) _machines[i]->Tick(nowMicros);
+    }
+
+    ApplySelectionChange();
+    PaintControlRows(now, nowMicros);
+
+    if (_selectedChannelIndex >= 0 && _machines[_selectedChannelIndex] != nullptr) {
+      _machines[_selectedChannelIndex]->Run(now);
+    }
+  }
 
   // =======================================================================================
   // State
@@ -275,7 +293,16 @@ public:
   uint8_t PressedCount() const         { return _pressedCount; }
   int8_t  SelectedChannelIndex() const { return _selectedChannelIndex; }
   PressedButtons HeldButtons() const   { return PressedButtons(_pressed, _pressedCount); }
-  uint16_t RowState(uint8_t row) const  { return row < ROWS ? _stable[row] : 0; }
+  uint16_t RowState(uint8_t row) const { return row < ROWS ? _stable[row] : 0; }
+
+  Machines::Machine *MachineAt(uint8_t channelIndex) const {
+    return channelIndex < CHANNELS ? _machines[channelIndex] : nullptr;
+  }
+
+  // The machine of the selected channel, or nullptr when no channel is selected.
+  Machines::Machine *SelectedMachine() const {
+    return _selectedChannelIndex < 0 ? nullptr : _machines[_selectedChannelIndex];
+  }
 
   bool IsDown(uint8_t index) const {
     if (index >= BUTTONS) return false;
@@ -283,11 +310,8 @@ public:
   }
 
   // ---- long press as a held modifier ----------------------------------------------------
-  // The machines doc asks for the held state as a continuous bitmap, and not as a pair of
-  // enter and exit events. These two functions are that bitmap. Read them each pass.
+  // These two functions give the held state as a continuous bitmap. Read them each pass.
   // Use them for a momentary layer, such as the ALT layer of a step.
-  // Use the OnLongPressed handlers for a gesture that acts one time, such as the yellow
-  // button that enters programming mode.
 
   // Returns true while the operator holds this button past LONG_PRESS_MS.
   bool IsLongPressed(uint8_t index) const {
@@ -298,6 +322,42 @@ public:
   // Returns the long-press bitmap of one fin. Bit n is /BTN_n, as RowState() uses.
   uint16_t LongPressedRow(uint8_t row) const {
     return row < ROWS ? _longPressed[row] : 0;
+  }
+
+  // =======================================================================================
+  // Selection and mode
+  // =======================================================================================
+
+  // Makes one channel the selected channel. A different channel in Edit mode returns to
+  // Play mode and it loses its edit session.
+  void SelectChannel(uint8_t channelIndex) {
+    if (channelIndex >= CHANNELS) return;
+    if (_selectedChannelIndex != (int8_t)channelIndex) {
+      for (uint8_t i = 0; i < CHANNELS; i++) {
+        if (i == channelIndex || _machines[i] == nullptr) continue;
+        _machines[i]->Mode = Machines::MachineMode::Play;
+      }
+    }
+    _selectedChannelIndex = (int8_t)channelIndex;
+  }
+
+  // Changes one channel between Play mode and Edit mode.
+  void ToggleMode(uint8_t channelIndex) {
+    if (channelIndex >= CHANNELS || _machines[channelIndex] == nullptr) return;
+    Machines::Machine *m = _machines[channelIndex];
+    m->Mode = (m->Mode == Machines::MachineMode::Edit) ? Machines::MachineMode::Play
+                                                       : Machines::MachineMode::Edit;
+  }
+
+  // Enables or disables the MIDI output of one channel. Any channel accepts this, and not
+  // only the selected channel.
+  void ToggleMute(uint8_t channelIndex) {
+    if (channelIndex >= CHANNELS || _machines[channelIndex] == nullptr) return;
+    Models::Channel *c = _machines[channelIndex]->ChannelData();
+    if (c == nullptr) return;
+    c->Mute = !c->Mute;
+    // A channel that the operator disables must not leave a note sounding.
+    if (c->Mute) _machines[channelIndex]->FlushNotes();
   }
 
   // =======================================================================================
@@ -365,6 +425,15 @@ public:
     FlushAllLeds();
   }
 
+  // Forgets what each LED shows. The next Update() paints every LED again.
+  void RepaintAll() {
+    for (uint8_t i = 0; i < CHANNELS; i++) {
+      _selectPainted[i] = 0xFF;
+      _statePainted[i]  = 0xFF;
+    }
+    _paintedSelection = -2;   // -2 forces the selection paint
+  }
+
   void SetIntensity(uint8_t value) {
     _intensity = (uint8_t)(value & 0x0F);
     SendToMaxChain(REG_INTENSITY, _intensity);
@@ -422,9 +491,7 @@ public:
     SendToMaxChain(REG_DISPTEST,  0x00);  // Send it a second time for HGSEMI clones
     SendToMaxChain(REG_DECODE,    0x00);  // Set no decode
     SendToMaxChain(REG_INTENSITY, _intensity);
-    // SCANLIMIT is 0x05, which is six digits. The UI plan gave 0x07, which is eight.
-    // Only DIG_0 to DIG_5 are wired. Eight digits waste 25% of the duty cycle.
-    // The row_board_button_test sketch also sets 0x05. The bench validated that sketch.
+    // SCANLIMIT is 0x05, which is six digits. Only DIG_0 to DIG_5 are wired.
     SendToMaxChain(REG_SCANLIMIT, 0x05);
     memset(_ledFb, 0, sizeof(_ledFb));
     for (uint8_t d = 0; d < 6; d++) SendToMaxChain((uint8_t)(REG_DIGIT0 + d), 0x00);
@@ -444,7 +511,6 @@ public:
   // This function keeps CLK HIGH between reads. The 74HC165 loads its inputs when SH/LD is
   // LOW. It shifts the data on the rising edge of CP. A pulse from HIGH to LOW to HIGH is
   // correct. The datasheet asks for a parked clock during the load.
-  // The Song Manager firmware and the Drum Sequencer firmware both do the same.
   //
   // The chain sends one fin at a time. For each fin, U3 comes first, from /BTN_7 to /BTN_0.
   // Then U4 comes, from /BTN_15 to /BTN_8. Then the next fin starts.
@@ -468,28 +534,32 @@ public:
     }
   }
 
+private:
+  // MAX7219 registers.
+  static constexpr uint8_t REG_DIGIT0    = 0x01;
+  static constexpr uint8_t REG_DECODE    = 0x09;
+  static constexpr uint8_t REG_INTENSITY = 0x0A;
+  static constexpr uint8_t REG_SCANLIMIT = 0x0B;
+  static constexpr uint8_t REG_SHUTDOWN  = 0x0C;
+  static constexpr uint8_t REG_DISPTEST  = 0x0F;
+
+  // The debounce integrates each bit on its own. A bit must disagree with the accepted
+  // state for DEBOUNCE_SAMPLES polls before Update() accepts the change.
+  // WARNING: do not debounce the whole word. One noisy input then blocks every button, and
+  // it blocks the releases also.
+  static constexpr uint8_t  DEBOUNCE_SAMPLES = 4;
+  static constexpr uint32_t POLL_MS          = 3;
+
   // =======================================================================================
-  // Press and release
+  // The held button list
   // =======================================================================================
 
   void AddToPressedButtons(uint8_t index) {
     if (_pressedCount >= UI_MAX_PRESSED) return;  // Store a maximum of ten held buttons
 
-    ButtonType type;
-    uint8_t    buttonIndex = index;
-    if (index < IDX_CHANNEL_EDIT) {
-      type = ButtonType::ChannelSelectButton;
-    } else if (index < IDX_STEP) {
-      type = ButtonType::ChannelEditButton;
-      buttonIndex = (uint8_t)(index - IDX_CHANNEL_EDIT);
-    } else {
-      type = ButtonType::StepButton;
-      buttonIndex = (uint8_t)(index - IDX_STEP);
-    }
-
     _pressed[_pressedCount].realIndex = index;
-    _pressed[_pressedCount].type      = type;
-    _pressed[_pressedCount].index     = buttonIndex;
+    _pressed[_pressedCount].type      = buttonTypeOf(index);
+    _pressed[_pressedCount].index     = localIndexOf(index);
     _pressedCount++;
   }
 
@@ -507,59 +577,175 @@ public:
     }
   }
 
+  // Copies the held buttons into out, but leaves out one button. Returns the count.
+  uint8_t CopyHeldExcept(uint8_t index, PressedButton *out) const {
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < _pressedCount; i++) {
+      if (_pressed[i].realIndex == index) continue;
+      out[n++] = _pressed[i];
+    }
+    return n;
+  }
+
+  // Marks one button as used, by its panel index.
+  void MarkConsumedIndex(uint8_t index) {
+    if (index >= BUTTONS) return;
+    _consumed[rowOf(index)] |= ((uint16_t)1 << columnToBtn(columnOf(index)));
+  }
+
+  // Marks each held button of a gesture as used. A used button gives no event on its
+  // release, because the gesture already read it. The green button of a length gesture is
+  // one example: it must not change the mute state when the operator lifts it.
+  void MarkConsumed(const PressedButtons &pressed) {
+    for (uint8_t k = 0; k < pressed.count(); k++) {
+      const PressedButton *b = pressed.at(k);
+      if (b != nullptr) MarkConsumedIndex(b->realIndex);
+    }
+  }
+
+  // =======================================================================================
+  // Press, release and long press
+  // =======================================================================================
+
   void OnButtonPress(uint8_t index) {
     _downAt[index] = millis();
     AddToPressedButtons(index);
   }
 
   void OnButtonRelease(uint8_t index) {
-    const uint8_t  row = rowOf(index);
-    const uint8_t  bit = columnToBtn(columnOf(index));
-    const uint16_t bitMask = (uint16_t)1 << bit;
-    const bool     wasLongPress = (_longPressed[row] & bitMask) != 0;
+    const uint8_t  row     = rowOf(index);
+    const uint16_t bitMask = (uint16_t)1 << columnToBtn(columnOf(index));
+
+    const bool wasLongPress = (_longPressed[row] & bitMask) != 0;
+    const bool wasConsumed  = (_consumed[row]    & bitMask) != 0;
     _longPressed[row] &= (uint16_t)~bitMask;
+    _consumed[row]    &= (uint16_t)~bitMask;
 
     RemoveFromPressedButtons(index);
 
-    // A button that reaches long-press emits NO press on its release.
-    // The long-press event already consumed it.
-    // Source: docs/16-channel-sequencer-machines.md, section The generic layer.
-    if (wasLongPress) return;
+    // A button that reached long press, and a button that a gesture used, both give no
+    // event on their release.
+    if (wasLongPress || wasConsumed) return;
 
-    // _pressed now holds only the other buttons. The listener gets this list.
+    // _pressed now holds only the other buttons.
     const PressedButtons pressed(_pressed, _pressedCount);
+    Dispatch(index, false, pressed);
+  }
 
-    if (index < IDX_CHANNEL_EDIT) {
-      if (_listener) _listener->OnChannelSelectorButtonPressed(index, pressed);
-      _selectedChannelIndex = (int8_t)index;
-    } else if (index < IDX_STEP) {
-      // Call the listener only for the edit button of the selected channel.
-      if ((int8_t)(index - IDX_CHANNEL_EDIT) == _selectedChannelIndex) {
-        if (_listener)
-          _listener->OnChannelEditButtonPressed((uint8_t)_selectedChannelIndex, pressed);
+  // Finds each held button that reaches LONG_PRESS_MS and fires its event one time.
+  void ScanLongPress(uint32_t now) {
+    for (uint8_t row = 0; row < ROWS; row++) {
+      if (_stable[row] == 0) continue;
+      for (uint8_t btn = 0; btn < COLS; btn++) {
+        if (((_stable[row]      >> btn) & 1) == 0) continue;   // Not down
+        if (((_longPressed[row] >> btn) & 1) != 0) continue;   // Already fired
+        const uint8_t index = indexOf(row, btnToColumn(btn));
+        if (now - _downAt[index] < LONG_PRESS_MS) continue;
+        _longPressed[row] |= ((uint16_t)1 << btn);
+
+        // The long press runs while the button is still down, so the held list must leave
+        // that button out. A handler then sees only the other buttons.
+        PressedButton scratch[UI_MAX_PRESSED];
+        const uint8_t n = CopyHeldExcept(index, scratch);
+        const PressedButtons pressed(scratch, n);
+        Dispatch(index, true, pressed);
       }
-    } else {
-      if (_listener)
-        _listener->OnStepButtonPressed(_selectedChannelIndex,
-                                       (uint8_t)(index - IDX_STEP), pressed);
     }
   }
 
-private:
-  // MAX7219 registers.
-  static constexpr uint8_t REG_DIGIT0    = 0x01;
-  static constexpr uint8_t REG_DECODE    = 0x09;
-  static constexpr uint8_t REG_INTENSITY = 0x0A;
-  static constexpr uint8_t REG_SCANLIMIT = 0x0B;
-  static constexpr uint8_t REG_SHUTDOWN  = 0x0C;
-  static constexpr uint8_t REG_DISPTEST  = 0x0F;
+  // Acts on one button event.
+  //   Channel select row — a press selects the channel. A long press changes the mode of
+  //     that channel and it selects the channel.
+  //   Channel state row — a press enables or disables the output of that channel. This
+  //     works on any channel. A long press does nothing.
+  //   Step rows — UI sends the event to the machine of the selected channel. With no
+  //     channel selected, UI sends nothing.
+  void Dispatch(uint8_t index, bool longPress, const PressedButtons &pressed) {
+    const ButtonType type  = buttonTypeOf(index);
+    const uint8_t    local = localIndexOf(index);
 
-  // The debounce integrates each bit on its own. A bit must disagree with the accepted
-  // state for DEBOUNCE_SAMPLES polls before Update() accepts the change.
-  // WARNING: do not debounce the whole word. One noisy input then blocks every button, and
-  // it blocks the releases also.
-  static constexpr uint8_t  DEBOUNCE_SAMPLES = 4;
-  static constexpr uint32_t POLL_MS          = 3;
+    if (_monitor != nullptr) {
+      _monitor->OnButtonEvent(type, local, _selectedChannelIndex, longPress, pressed);
+    }
+    MarkConsumed(pressed);
+
+    switch (type) {
+      case ButtonType::ChannelSelectButton:
+        if (longPress) ToggleMode(local);
+        SelectChannel(local);
+        return;
+
+      case ButtonType::ChannelEditButton:
+        if (!longPress) ToggleMute(local);
+        return;
+
+      case ButtonType::StepButton: {
+        Machines::Machine *m = SelectedMachine();
+        if (m == nullptr) return;
+        if (longPress) m->OnStepButtonLongPressed(local, pressed);
+        else           m->OnStepButtonPressed(local, pressed);
+        return;
+      }
+    }
+  }
+
+  // =======================================================================================
+  // Painting
+  // =======================================================================================
+
+  // Gives the step rows to the machine of the selected channel. With no channel selected,
+  // the step rows go dark.
+  void ApplySelectionChange() {
+    if (_selectedChannelIndex == _paintedSelection) return;
+    if (_selectedChannelIndex < 0) {
+      for (uint8_t s = 0; s < STEPS; s++) SetStepLed(s, COL_OFF);
+    } else if (_machines[_selectedChannelIndex] != nullptr) {
+      // The new machine paints all 128 step LEDs. A clear is not necessary.
+      _machines[_selectedChannelIndex]->Repaint();
+    }
+    _paintedSelection = _selectedChannelIndex;
+  }
+  // Row 2 is the green channel state LED. It is green when the output is enabled.
+  // Row 1 is the yellow channel select LED. It shows four states.
+  //   Edit mode — it blinks between the machine colour and red.
+  //   The selected channel in Play mode — it is solid in the machine colour.
+  //   A channel that sends a NOTE-ON while another channel is selected — it flashes in
+  //   the machine colour for NOTE_FLASH_MICROS. This is the MIDI activity indicator.
+  //   Any other channel — it is dark.
+  // Row 2 is the green channel state LED. It is green when the output is enabled.
+  void PaintControlRows(uint32_t now, uint32_t nowMicros) {
+    const bool blinkPhase = ((now / BLINK_MS) & 1UL) != 0UL;
+
+    for (uint8_t i = 0; i < CHANNELS; i++) {
+      uint8_t select = COL_OFF;
+      uint8_t state  = COL_OFF;
+
+      Machines::Machine *m = _machines[i];
+      if (m != nullptr) {
+        const Models::Channel *c = m->ChannelData();
+        const bool enabled = (c != nullptr && !c->Mute);
+        if (enabled) state = COL_GREEN;
+
+        if (m->Mode == Machines::MachineMode::Edit) {
+          select = blinkPhase ? (uint8_t)COL_RED : m->Colour();
+        } else if (_selectedChannelIndex == (int8_t)i) {
+          select = m->Colour();
+        } else if (m->NoteFlashActive(nowMicros, NOTE_FLASH_MICROS)) {
+          // This channel just sent a note-on, and the operator looks at another channel.
+          select = m->Colour();
+        }
+      }
+
+      if (select != _selectPainted[i]) {
+        _selectPainted[i] = select;
+        SetChannelSelectLed(i, select);
+      }
+      if (state != _statePainted[i]) {
+        _statePainted[i] = state;
+        SetChannelEditLed(i, state);
+      }
+    }
+  }
 
   void MaxFlushDigit(uint8_t dig) {
     uint8_t regs[ROWS], vals[ROWS];
@@ -570,7 +756,15 @@ private:
     SendToMaxChainPerChip(regs, vals);
   }
 
-  UiListener *_listener = nullptr;
+  // =======================================================================================
+  // Fields
+  // =======================================================================================
+
+  UiMonitor         *_monitor = nullptr;
+  // The clock. _pulseIntervalMicros starts at the 120 BPM value, 60e6 / (120 x 24).
+  uint32_t _pulseIntervalMicros = 20833;
+  uint32_t _lastPulseMicros     = 0;
+  Machines::Machine *_machines[CHANNELS] = {};
 
   // The frame buffer. Index it as [fin][DIG 0 to 5]. Each value is a SEG bitmask.
   uint8_t _ledFb[ROWS][6] = {};
@@ -591,61 +785,13 @@ private:
   // bitmap uses the same bit order as _stable.
   uint16_t _longPressed[ROWS] = {};
 
-  // Copies the held buttons into out, but leaves out one button.
-  // The long-press event then gives `pressed` the same meaning as a release handler: the
-  // OTHER buttons. Returns the count.
-  uint8_t CopyHeldExcept(uint8_t index, PressedButton *out) const {
-    uint8_t n = 0;
-    for (uint8_t i = 0; i < _pressedCount; i++) {
-      if (_pressed[i].realIndex == index) continue;
-      out[n++] = _pressed[i];
-    }
-    return n;
-  }
+  // One bit for each held button that a gesture used. The same bit order again.
+  uint16_t _consumed[ROWS] = {};
 
-  // Calls the long-press handler of one button. UI calls this function one time for each
-  // press, at LONG_PRESS_MS. The button is still down.
-  void FireLongPress(uint8_t index) {
-    PressedButton scratch[UI_MAX_PRESSED];
-    const uint8_t n = CopyHeldExcept(index, scratch);
-    const PressedButtons pressed(scratch, n);
-
-    if (index < IDX_CHANNEL_EDIT) {
-      if (_listener) _listener->OnChannelSelectorButtonLongPressed(index, pressed);
-      // The manual states that a long press of the yellow button selects the channel.
-      // UI sets the selection after the handler runs, which is what the release path
-      // does also. Therefore a handler always sees the previous selection.
-      _selectedChannelIndex = (int8_t)index;
-    } else if (index < IDX_STEP) {
-      // UI calls the handler only for the edit button of the selected channel. This is
-      // the same rule that the release path uses. No document gives a rule for a long
-      // press of the green button.
-      if ((int8_t)(index - IDX_CHANNEL_EDIT) == _selectedChannelIndex) {
-        if (_listener)
-          _listener->OnChannelEditButtonLongPressed((uint8_t)_selectedChannelIndex,
-                                                    pressed);
-      }
-    } else {
-      if (_listener)
-        _listener->OnStepButtonLongPressed(_selectedChannelIndex,
-                                           (uint8_t)(index - IDX_STEP), pressed);
-    }
-  }
-
-  // Finds each held button that reaches LONG_PRESS_MS and fires its event one time.
-  void ScanLongPress(uint32_t now) {
-    for (uint8_t row = 0; row < ROWS; row++) {
-      if (_stable[row] == 0) continue;
-      for (uint8_t btn = 0; btn < COLS; btn++) {
-        if (((_stable[row]     >> btn) & 1) == 0) continue;   // Not down
-        if (((_longPressed[row] >> btn) & 1) != 0) continue;  // Already fired
-        const uint8_t index = indexOf(row, btnToColumn(btn));
-        if (now - _downAt[index] < LONG_PRESS_MS) continue;
-        _longPressed[row] |= ((uint16_t)1 << btn);
-        FireLongPress(index);
-      }
-    }
-  }
+  // The colour that each control-row LED shows. 0xFF forces a paint.
+  uint8_t _selectPainted[CHANNELS] = {};
+  uint8_t _statePainted[CHANNELS]  = {};
+  int8_t  _paintedSelection = -2;   // -2 forces the first selection paint
 };
 
 
