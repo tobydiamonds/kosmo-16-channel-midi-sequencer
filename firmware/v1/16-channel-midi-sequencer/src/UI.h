@@ -197,20 +197,56 @@ public:
   // holding a step button, so the MidiInChannel field of the channel is not tested.
   // ❓ No document gives a rule for this. Live recording, which has no held button, will
   // need that field.
+  // The raw MIDI IN monitor, which the serial command `m` turns on, also prints the reason
+  // that a note reached no step. The gesture needs three conditions at one time, so a
+  // silent failure gives the operator no way to tell which one it was.
   void PollNoteEntry() {
+    Midi::MidiController &midi = Midi::MidiController::Instance();
+    const bool trace = midi.RawMonitor();
+
     Midi::MidiController::NoteIn in;
-    while (Midi::MidiController::Instance().ReadNoteOn(in)) {
-      if (_selectedChannelIndex < 0) continue;
+    while (midi.ReadNoteOn(in)) {
+      if (_selectedChannelIndex < 0) {
+        if (trace) Serial.println(F("   note entry: NO CHANNEL IS SELECTED"));
+        continue;
+      }
 
       Machines::Machine *m = _machines[_selectedChannelIndex];
-      if (m == nullptr) continue;
-      if (m->Mode != Machines::MachineMode::Edit) continue;
+      if (m == nullptr) {
+        if (trace) Serial.println(F("   note entry: the channel has no machine"));
+        continue;
+      }
+      if (m->Mode != Machines::MachineMode::Edit) {
+        if (trace) {
+          Serial.print(F("   note entry: channel "));
+          Serial.print(_selectedChannelIndex + 1);
+          Serial.println(F(" is in PLAY mode. Hold its yellow select button for 3 s."));
+        }
+        continue;
+      }
 
       const int16_t step = HeldStepIndex();
-      if (step < 0) continue;
+      if (step < 0) {
+        if (trace) {
+          Serial.print(F("   note entry: NO STEP BUTTON IS HELD. held buttons="));
+          Serial.println(_pressedCount);
+        }
+        continue;
+      }
 
       m->OnNoteEntry((uint8_t)step, in.note, in.velocity);
       MarkConsumedIndex((uint8_t)(IDX_STEP + step));
+
+      if (trace) {
+        Serial.print(F("   note entry: note "));
+        Serial.print(in.note);
+        Serial.print(F(" vel "));
+        Serial.print(in.velocity);
+        Serial.print(F(" -> channel "));
+        Serial.print(_selectedChannelIndex + 1);
+        Serial.print(F(" step "));
+        Serial.println(step + 1);
+      }
     }
   }
 
@@ -332,6 +368,8 @@ public:
   // Play mode and it loses its edit session.
   void SelectChannel(uint8_t channelIndex) {
     if (channelIndex >= CHANNELS) return;
+
+
     if (_selectedChannelIndex != (int8_t)channelIndex) {
       for (uint8_t i = 0; i < CHANNELS; i++) {
         if (i == channelIndex || _machines[i] == nullptr) continue;

@@ -66,6 +66,14 @@ public:
     usbHost.begin();
   }
 
+  // ---- the slow-baud rise-time test, REMOVED 2026-12-09 ----------------------------------
+  // A serial command once switched this port between 31250 and 3125 baud. It found a tired
+  // 6N138 on MIDI IN: the bytes were clean at 3125 and corrupt at 31250, which proved that
+  // the input could not follow the edges and excluded every static fault at once.
+  // To repeat that test, change MIDI_BAUD above and patch MIDI OUT A into MIDI IN, so that
+  // the Teensy drives both ends. No instrument talks at any rate but 31250, so the test
+  // needs the loopback cable.
+
   // Services the USB host. Call this function from loop() each time.
   void Update() {
     usbHost.Task();

@@ -129,6 +129,8 @@ static void info() {
                                                                               : F("off"));
 
   Serial.println(F("--- midi in (DIN) ---"));
+  Serial.print(F("  baud="));
+  Serial.println(Midi::MIDI_BAUD);
   Serial.print(F("  raw bytes read="));
   Serial.print(Midi::MidiController::Instance().RawInBytes());
   Serial.print(F("  note-on messages read="));
@@ -281,9 +283,14 @@ static void benchPattern() {
   c.Steps[13].Length = 29;  
   machines[focus].Repaint();
 
+  // ⚠️ Keep these numbers the same as the four steps above. A stale message here cost one
+  // bench session: it named the notes of an older pattern, and the loopback test then read
+  // as corrupt data when the bytes on the wire were correct.
   Serial.print(F("channel "));
   Serial.print(focus + 1);
-  Serial.print(F(": steps 1, 5, 9 and 13 are active, notes 57, 60, 63, 66, on MIDI channel "));
+  Serial.print(F(": steps 1, 6, 10 and 14 are active, notes 45, 48, 41, 43, velocity "));
+  Serial.print(c.Volume);
+  Serial.print(F(", on MIDI channel "));
   Serial.print(c.MidiOutChannel);
   Serial.println(F(". The output is on. Press 'p' to play."));
 }
