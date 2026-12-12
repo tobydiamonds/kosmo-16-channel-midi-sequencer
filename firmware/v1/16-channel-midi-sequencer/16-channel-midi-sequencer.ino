@@ -10,7 +10,9 @@
 //   x  Return every track to step 1
 //   [  Tempo down 5 BPM            ]  Tempo up 5 BPM
 //   k  MIDI clock out on or off
+//   t  Change the machine of the selected channel between sequencer and drone
 //   9  Bench pattern on the selected channel, and enable its output
+//   7  Bench drone on the selected channel, and enable its output
 //   m  Raw MIDI IN monitor on or off, which prints every byte on DIN IN
 //   i  Print the state of the panel, the clock and each channel
 //   s  Print the raw button state of each row
@@ -26,6 +28,7 @@
 #include "src/ChannelHelper.h"
 #include "src/models/Channel.h"
 #include "src/machines/SequencerMachine.h"
+#include "src/machines/DroneMachine.h"
 
 static UI    ui;
 static Clock clock_;
@@ -34,7 +37,58 @@ static Clock clock_;
 static Models::Channel channels[Models::CHANNEL_COUNT];
 
 // One machine for each channel. UI holds a pointer to each one.
-static Machines::SequencerMachine machines[Models::CHANNEL_COUNT];
+// Each machine type has its own array of 16 objects. A channel uses one object of the
+// array of its machine type. This follows the restructure of 2026-12-08, which gives each
+// channel its own machine object.
+// ⚠️ The docs ratify 5 stateless singletons instead of 80 objects. The code does not do
+// that, and this change does not change it.
+// ⚠️ Three machines are NOT implemented: chord, arpeggio and drum.
+static Machines::SequencerMachine sequencerMachines[Models::CHANNEL_COUNT];
+static Machines::DroneMachine     droneMachines[Models::CHANNEL_COUNT];
+
+// The machine type of each channel. One of the Models::MachineType codes.
+static uint8_t machineType[Models::CHANNEL_COUNT] = {};
+
+// Gives one machine type to one channel. It creates the machine and it gives it to UI.
+// The machine keeps the mode of the channel, so a swap does not end an edit session.
+// ⚠️ The panel gesture for this is green held plus a press on yellow, which cycles the
+// five machines. UI does NOT implement that gesture. The serial command 't' is a bench
+// fixture that stands in for it. See docs/16-channel-sequencer.md -> Selecting a
+// Channel's Machine.
+static void setMachine(uint8_t channelIndex, uint8_t type) {
+  if (channelIndex >= Models::CHANNEL_COUNT) return;
+
+  Machines::Machine *old = ui.MachineAt(channelIndex);
+  Machines::MachineMode mode = Machines::MachineMode::Play;
+  if (old != nullptr) {
+    mode = old->Mode;
+    old->FlushNotes();      // A swap must not leave a note sounding
+  }
+
+  Machines::Machine *next = nullptr;
+  if (type == Models::MACHINE_DRONE) {
+    droneMachines[channelIndex].Create(channels[channelIndex],
+                                       Midi::MidiController::Instance(), ui);
+    next = &droneMachines[channelIndex];
+  } else {
+    type = Models::MACHINE_SEQUENCER;
+    sequencerMachines[channelIndex].Create(channels[channelIndex],
+                                           Midi::MidiController::Instance(), ui);
+    next = &sequencerMachines[channelIndex];
+  }
+
+  machineType[channelIndex] = type;
+  next->Mode = mode;
+  ui.AttachMachine(channelIndex, *next);
+  ui.RepaintAll();
+}
+
+static const char *machineName(uint8_t type) {
+  switch (type) {
+    case Models::MACHINE_DRONE: return "drone";
+    default:                    return "sequencer";
+  }
+}
 
 static const char *colourName(uint8_t c) {
   switch (c) {
@@ -164,6 +218,8 @@ static void info() {
     Serial.print(edit ? F("Edit") : F("Play"));
     Serial.print(F("  output="));
     Serial.print(enabled ? F("on") : F("off"));
+    Serial.print(F("  machine="));
+    Serial.print(machineName(machineType[i]));
     Serial.print(F("  colour="));
     Serial.print(colourName(m->Colour()));
     Serial.print(F("  lastStep="));
@@ -203,13 +259,77 @@ static void dumpState() {
   }
 }
 
+// Prints what the drone machine of one channel holds.
+// The drone has no steps. It shows the cluster, the gate and the three modulators.
+static void dumpDrone(uint8_t channelIndex) {
+  Models::Channel      &c = channels[channelIndex];
+  Machines::DroneMachine &m = droneMachines[channelIndex];
+
+  Serial.print(F("channel "));
+  Serial.print(channelIndex + 1);
+  Serial.print(F("  machine=drone  divider="));
+  Serial.print(c.Divider);
+  Serial.print(F("  volume="));
+  Serial.print(c.Volume);
+  Serial.print(F("  mode="));
+  Serial.print(m.Mode == Machines::MachineMode::Edit ? F("Edit") : F("Play"));
+  Serial.print(F("  output="));
+  Serial.print(c.Mute ? F("off") : F("on"));
+  Serial.print(F("  midi out ch="));
+  Serial.println(c.MidiOutChannel);
+
+  Serial.print(F("  cluster notes: "));
+  for (uint8_t i = 0; i < Machines::DroneMachine::CLUSTER_NOTES; i++) {
+    if (i) Serial.print(' ');
+    printNote(m.ClusterNote(i));
+  }
+  Serial.print(F("   sounding="));
+  Serial.println(m.IsSounding() ? F("yes") : F("no"));
+
+  Serial.print(F("  gate row 1 (fin row3): "));
+  for (uint8_t s = 0; s < Machines::DroneMachine::GATE_COLUMNS; s++) {
+    Serial.print(c.Steps[s].State ? '1' : '.');
+  }
+  Serial.print(F("   column="));
+  if (m.PlayingStep() < 0) Serial.print(F("stopped"));
+  else                     Serial.print(m.PlayingStep() + 1);
+  Serial.print(F("  one bar = 96 x divider pulses = "));
+  Serial.print(96UL * (c.Divider == 0 ? 1 : c.Divider));
+  Serial.println(F(" pulses"));
+
+  for (uint8_t i = 0; i < Machines::DroneMachine::MODULATORS; i++) {
+    Serial.print(F("  CC"));
+    Serial.print(i + 1);
+    Serial.print(F(" row "));
+    Serial.print(i + 6);
+    Serial.print(F(" (fin row"));
+    Serial.print(i + 8);
+    Serial.print(F("): "));
+    for (uint8_t col = 0; col < Machines::DroneMachine::GATE_COLUMNS; col++) {
+      Serial.print((col < m.ModulatorSpeed(i)) ? (char)0x31 : (char)0x2E);
+    }
+    Serial.print(F("  speed="));
+    Serial.print(m.ModulatorSpeed(i));
+    Serial.print(F(" cycles per bar  cc number="));
+    printNote(m.ModulatorCcNumber(i));
+    Serial.print(F("  top="));
+    Serial.print(m.ModulatorCcTop(i));
+    if (m.ModulatorSpeed(i) == 0) Serial.print(F("   (off, no CC is sent)"));
+    else if (m.ModulatorCcNumber(i) == Models::STEP_VALUE_NONE)
+      Serial.print(F("   (no CC number, nothing is sent)"));
+    Serial.println();
+  }
+}
+
 // Prints what the machine of the selected channel holds.
 static void dumpChannel() {
   const int8_t focus = ui.SelectedChannelIndex();
   if (focus < 0) { Serial.println(F("No channel is selected.")); return; }
 
+  if (machineType[focus] == Models::MACHINE_DRONE) { dumpDrone((uint8_t)focus); return; }
+
   Models::Channel &c = channels[focus];
-  Machines::SequencerMachine &m = machines[focus];
+  Machines::SequencerMachine &m = sequencerMachines[focus];
 
   Serial.print(F("channel "));
   Serial.print(focus + 1);
@@ -263,6 +383,12 @@ static void benchPattern() {
   const int8_t focus = ui.SelectedChannelIndex();
   if (focus < 0) { Serial.println(F("No channel is selected. Press a yellow button.")); return; }
 
+  if (machineType[focus] == Models::MACHINE_DRONE) {
+    Serial.println(F("That channel runs the drone machine. Send '7' instead, or 't' to"));
+    Serial.println(F("return the channel to the sequencer machine."));
+    return;
+  }
+
   Models::Channel &c = channels[focus];
   for (uint8_t s = 0; s < Models::CHANNEL_STEPS; s++) {
     ChannelHelper::ResetStep(c.Steps[s]);
@@ -281,7 +407,7 @@ static void benchPattern() {
   c.Steps[13].State = true;
   c.Steps[13].Note1 = 43;
   c.Steps[13].Length = 29;  
-  machines[focus].Repaint();
+  sequencerMachines[focus].Repaint();
 
   // ⚠️ Keep these numbers the same as the four steps above. A stale message here cost one
   // bench session: it named the notes of an older pattern, and the loopback test then read
@@ -298,6 +424,12 @@ static void benchPattern() {
 static void benchChordPattern() {
   const int8_t focus = ui.SelectedChannelIndex();
   if (focus < 0) { Serial.println(F("No channel is selected. Press a yellow button.")); return; }
+
+  if (machineType[focus] == Models::MACHINE_DRONE) {
+    Serial.println(F("That channel runs the drone machine. Send '7' instead, or 't' to"));
+    Serial.println(F("return the channel to the sequencer machine."));
+    return;
+  }
 
   Models::Channel &c = channels[focus]; 
   for (uint8_t s = 0; s < Models::CHANNEL_STEPS; s++) {
@@ -336,7 +468,50 @@ static void benchChordPattern() {
   c.Steps[13].Note4 = 65;
 
 
-  machines[focus].Repaint();
+  sequencerMachines[focus].Repaint();
+}
+
+// A bench fixture for the drone machine. It puts the drone machine on the selected
+// channel, it sets a four-note cluster, it leaves the gate on all 16 columns and it sets
+// one modulator. It also enables the output of that channel.
+// The result is one sustained chord plus a slow CC1 sweep.
+// ⚠️ This is a test fixture. No document specifies it.
+static void benchDrone() {
+  const int8_t focus = ui.SelectedChannelIndex();
+  if (focus < 0) { Serial.println(F("No channel is selected. Press a yellow button.")); return; }
+
+  setMachine((uint8_t)focus, Models::MACHINE_DRONE);
+
+  Models::Channel &c = channels[focus];
+
+  // Am7, which is A3, C4, E4 and G4. The four notes sound together.
+  c.Steps[0].Note1 = 57;
+  c.Steps[0].Note2 = 60;
+  c.Steps[0].Note3 = 64;
+  c.Steps[0].Note4 = 67;
+
+  // CC1 is the modulation wheel, number 1. The sweep runs from 0 up to 127.
+  c.Steps[0].CC1Parameter = 1;
+  c.Steps[0].CC1Value     = 127;
+
+  // Row 6, column 1 only. That is one cycle for each bar, which is the slowest sweep.
+  for (uint8_t i = 0; i < 16; i++) {
+    c.Steps[Machines::DroneMachine::ROW_CC1 * 16 + i].State = (i == 0);
+  }
+
+  c.Divider = 4;        // One bar is 96 x 4 = 384 pulses, which is four quarter notes
+  c.Mute    = false;
+
+  droneMachines[focus].Repaint();
+
+  Serial.print(F("channel "));
+  Serial.print(focus + 1);
+  Serial.println(F(" runs the drone machine."));
+  Serial.println(F("  cluster notes 57, 60, 64, 67. The gate is on for all 16 columns."));
+  Serial.println(F("  CC1 number 1 sweeps 0 to 127, one cycle for each bar."));
+  Serial.println(F("  divider=4, so one bar is 384 pulses, which is 4 quarter notes."));
+  Serial.println(F("  The output is on. Press 'p' to play. The notes start on the first"));
+  Serial.println(F("  pulse, and they hold until you press the green button."));
 }
 
 static void handleChar(char ch) {
@@ -382,6 +557,32 @@ static void handleChar(char ch) {
         Serial.println(F("  Every byte on DIN IN now prints as hex."));
         Serial.println(F("  Play a key. Many keyboards also send FE every 300 ms with no"));
         Serial.println(F("  key pressed, which alone proves the input chain works."));
+      }
+      break;
+    }
+    case '7': benchDrone(); break;
+    case 't': {
+      // Changes the machine of the selected channel. The panel gesture for this is green
+      // held plus a press on yellow, and UI does not implement it yet.
+      // ⚠️ Only two of the five machines exist, so this command moves between those two.
+      // The documented cycle is sequencer, chord, drone, arpeggio, drum.
+      const int8_t focus = ui.SelectedChannelIndex();
+      if (focus < 0) { Serial.println(F("No channel is selected.")); break; }
+      const uint8_t next = (machineType[focus] == Models::MACHINE_SEQUENCER)
+                               ? Models::MACHINE_DRONE : Models::MACHINE_SEQUENCER;
+      setMachine((uint8_t)focus, next);
+      Serial.print(F("channel "));
+      Serial.print(focus + 1);
+      Serial.print(F(" machine="));
+      Serial.println(machineName(machineType[focus]));
+      // ⚠️ The select LED cannot show which machine is on a channel. Slot 1 has no red,
+      // so the sequencer yellow and the drone green both read as green on that row.
+      Serial.println(F("  WARNING: the select LED cannot tell you the machine. Slot 1 has"));
+      Serial.println(F("  no red, so sequencer yellow and drone green both read as green."));
+      Serial.println(F("  Send 'i' to read the machine of every channel."));
+      if (next == Models::MACHINE_DRONE) {
+        Serial.println(F("  The drone takes the step bytes, so the step pattern is gone."));
+        Serial.println(F("  Row 1 is the gate. Rows 6, 7 and 8 are the CC speeds."));
       }
       break;
     }
@@ -437,8 +638,7 @@ void setup() {
   Midi::MidiController::Instance().Begin();
 
   for (uint8_t i = 0; i < Models::CHANNEL_COUNT; i++) {
-    machines[i].Create(channels[i], Midi::MidiController::Instance(), ui);
-    ui.AttachMachine(i, machines[i]);
+    setMachine(i, Models::MACHINE_SEQUENCER);
   }
 
   clock_.Begin(ui, Midi::MidiController::Instance());
@@ -447,7 +647,8 @@ void setup() {
   Serial.println();
   Serial.println(F("Kosmo 16-channel MIDI sequencer. 16 channels, 16 machines."));
   Serial.println(F("  p=play/stop  u=pause  x=reset  [ ]=tempo  k=midi clock out"));
-  Serial.println(F("  9=bench pattern  8=bench chords  m=raw midi in  i=info  s=raw state"));
+  Serial.println(F("  9=bench pattern  8=bench chords  7=bench drone  t=machine type"));
+  Serial.println(F("  m=raw midi in  i=info  s=raw state"));
   Serial.println(F("  d=channel  c=clear LEDs"));
   Serial.println(F("  l=button event log  e=change the mode  +/-=intensity"));
   Serial.println();
@@ -455,7 +656,7 @@ void setup() {
   Serial.println(F("  1. Press the yellow button of channel 1, to select it."));
   Serial.println(F("  2. Send '9', which programs four steps and enables the output."));
   Serial.println(F("  3. Send 'p' to play. The playhead walks the first 16 step LEDs."));
-  Serial.println(F("  Or program it by hand: long press yellow for 3000 ms to enter"));
+  Serial.println(F("  Or program it by hand: long press yellow for 2000 ms to enter"));
   Serial.println(F("  programming mode, press green to enable, then press step buttons."));
   info();
 

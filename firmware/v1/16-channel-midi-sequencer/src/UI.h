@@ -59,7 +59,7 @@ public:
   static constexpr bool PANEL_LEFT_IS_HIGH_REF = true;
 
   // The hold time that makes a press a long press.
-  static constexpr uint32_t LONG_PRESS_MS = 3000;
+  static constexpr uint32_t LONG_PRESS_MS = 2000;
 
   // The blink period of the channel select LED of a channel in Edit mode.
   static constexpr uint32_t BLINK_MS = 250;
@@ -220,7 +220,7 @@ public:
         if (trace) {
           Serial.print(F("   note entry: channel "));
           Serial.print(_selectedChannelIndex + 1);
-          Serial.println(F(" is in PLAY mode. Hold its yellow select button for 3 s."));
+          Serial.println(F(" is in PLAY mode. Hold its yellow select button for 2 s."));
         }
         continue;
       }

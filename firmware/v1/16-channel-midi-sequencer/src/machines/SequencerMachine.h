@@ -35,7 +35,7 @@ public:
   // YELLOW is only one die away from white, which is why it is hard to find.
   // WARNING: the MAX7219 intensity register covers one whole fin of 16 steps, so there is
   // no way to dim one LED on its own. The colour is the only control.
-  static const uint8_t COL_STEP_PLAYHEAD = COL_GREEN;
+  static const uint8_t COL_STEP_PLAYHEAD = COL_RED;
 
   // The clock gives 24 pulses for each quarter note. A divider of 1 is a 16th note,
   // which is 6 pulses. Pulses for each step are 6 x Divider.
