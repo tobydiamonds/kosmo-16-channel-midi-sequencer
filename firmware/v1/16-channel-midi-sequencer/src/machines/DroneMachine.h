@@ -40,13 +40,16 @@ public:
 
   // ---- the grid colours ------------------------------------------------------------------
   // An active gate column is GREEN, which is the machine colour.
-  // An inactive gate column is DARK. ✅ The human set this on 2026-12-12. A white column
-  // reads as lit, so the operator cannot see the gate pattern at all.
+  // An inactive gate column is WHITE, as an inactive step is on the sequencer machine.
+  // ✅ The human set this on 2026-12-12, after a short period of DARK on the same day.
+  // The dark reading came from a bench symptom that the channel select LED mis-attributed
+  // to this machine. See the firmware section of docs/16-channel-sequencer.md.
   // The playhead is RED. It paints over the colour of the column that it is on.
-  // A lit bar column is GREEN. A dark bar column is off.
+  // A lit bar column is GREEN. An unlit bar column is OFF, and NOT white. A white column
+  // on a bar row would light the whole row and the bar could not be read.
   // ⚠️ No document gives these colours. The sequencer machine's choice sets the pattern.
   static const uint8_t COL_GATE_ACTIVE   = COL_GREEN;
-  static const uint8_t COL_GATE_INACTIVE = COL_OFF;
+  static const uint8_t COL_GATE_INACTIVE = COL_WHITE;
   static const uint8_t COL_GATE_PLAYHEAD = COL_RED;
   static const uint8_t COL_BAR_LIT       = COL_GREEN;
 
@@ -196,7 +199,6 @@ public:
     // Every gesture with another held button does nothing on this machine. The documents
     // name green plus a step, and a step copy has no meaning with no per-step data.
     if (pressed.any()) return;
-
     const uint8_t row    = (uint8_t)(stepIndex / GATE_COLUMNS);
     const uint8_t column = (uint8_t)(stepIndex % GATE_COLUMNS);
 
@@ -210,38 +212,76 @@ public:
     }
   }
 
-  // A long press does nothing. This machine has no per-step settings, so it has no ALT
-  // layer. UI still eats the release of that button.
+  // 🔑 A LONG PRESS DOES THE SAME AS A PRESS on this machine.
+  // This machine has no per-step settings, so it has no ALT layer, and a long press has no
+  // second meaning to hold.
+  // ⚠️⚠️ This is not a nicety. UI fires the long press at LONG_PRESS_MS, which is 2000 ms,
+  // and the button then gives NO release event. A handler that did nothing here therefore
+  // threw away every press that the operator held for two seconds, which is what an
+  // operator does while watching an LED. The gate row and the three bar rows both looked
+  // dead. ✅ The human found this at the bench on 2026-12-12.
+  // ⚠️ The sequencer machine must NOT copy this rule. Its long press owns the ALT layer and
+  // the copy gesture.
   void OnStepButtonLongPressed(uint8_t stepIndex, const PressedButtons &pressed) override {
-    (void)stepIndex; (void)pressed;
+    OnStepButtonPressed(stepIndex, pressed);
   }
 
-  // The operator holds a step button and strikes a key on the MIDI IN port.
-  // The note goes into the cluster. A fifth note drops the first one and the list shifts
-  // down, as it does on the sequencer machine.
-  // ⚠️ The documents leave this open. Main doc open question 32 asks whether an incoming
-  // note sets one of the four cluster notes or is ignored. This code sets the cluster,
-  // because the panel has no encoders yet, so a key is the only way to set a note.
-  // The held column has no part in the result, because the notes are channel values.
-  // ⚠️ A change to the cluster does not retrigger a sounding note. The next gate takes it.
+  // ---- note entry: hold STEP 1 and play the keys -----------------------------------------
+  // The operator holds STEP 1 and strikes up to four keys on the MIDI IN port. Those keys
+  // become the cluster. The channel must be in Edit mode, which UI tests.
+  //
+  // 🔑 The FIRST key of one hold CLEARS the cluster and takes NOTE 1. Each later key of the
+  // same hold fills NOTE 2, NOTE 3 and NOTE 4. A fifth key drops the first note and the
+  // list shifts down.
+  // The clear is what makes the gesture SET the notes rather than add to them. Without it
+  // the A3 that a new drone channel carries can never be removed, and a four-note cluster
+  // can never become a three-note cluster.
+  // ✅ The human asked for this gesture on 2026-12-12.
+  //
+  // ⚠️ STEP 1 ONLY. The human named step 1, and the four notes are one channel value, so
+  // one button owns them. A hold of any other step refuses the note and keeps its own
+  // meaning, which is a gate column on row 1 and a bar on rows 6 to 8.
+  // ❓ Whether the whole gate row should open note entry is NOT decided.
+  //
+  // ⚠️ A cluster that sounds is CUT when the notes change. The level rule in Pulse() starts
+  // the new cluster at the next column boundary, so the operator hears the change within one
+  // column. That is my call, and one line reverses it. No document gives a rule.
   // ⚠️ The velocity is NOT stored. Volume is a channel value on this machine.
-  void OnNoteEntry(uint8_t stepIndex, uint8_t note, uint8_t velocity) override {
-    (void)stepIndex; (void)velocity;
-    if (_channel == nullptr || note > 127) return;
+  // ⚠️ The gesture captures no LENGTH and it does not filter on MidiInChannel.
+  bool OnNoteEntry(uint8_t stepIndex, uint8_t note, uint8_t velocity,
+                   bool firstOfHold) override {
+    (void)velocity;
+    if (_channel == nullptr || note > 127) return false;
+
+    if (stepIndex != 0) {
+      if (_midi != nullptr && _midi->RawMonitor()) {
+        Serial.println(F("   note entry: the DRONE machine takes notes on STEP 1 only."));
+      }
+      return false;
+    }
 
     Models::Step &first = _channel->Steps[0];
     const uint8_t none  = Models::STEP_VALUE_NONE;
 
-    if      (first.Note1 == none) first.Note1 = note;
-    else if (first.Note2 == none) first.Note2 = note;
-    else if (first.Note3 == none) first.Note3 = note;
-    else if (first.Note4 == none) first.Note4 = note;
+    if (firstOfHold) {
+      first.Note1 = note;
+      first.Note2 = none;
+      first.Note3 = none;
+      first.Note4 = none;
+    } else if (first.Note1 == none) first.Note1 = note;
+    else if (first.Note2 == none)   first.Note2 = note;
+    else if (first.Note3 == none)   first.Note3 = note;
+    else if (first.Note4 == none)   first.Note4 = note;
     else {
       first.Note1 = first.Note2;
       first.Note2 = first.Note3;
       first.Note3 = first.Note4;
       first.Note4 = note;
     }
+
+    // Cut a sounding cluster. Pulse() starts the new notes at the next column boundary.
+    StopCluster();
+    return true;
   }
 
   // ---- state for the serial log ----------------------------------------------------------

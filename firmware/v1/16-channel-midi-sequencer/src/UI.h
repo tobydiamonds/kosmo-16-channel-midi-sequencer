@@ -160,6 +160,10 @@ public:
   // changes it.
   void SetMonitor(UiMonitor *monitor) { _monitor = monitor; }
 
+  // Gives UI the cycler that changes the machine of a channel. The gesture is: hold a
+  // green button, then press a yellow button. Pass nullptr to turn the gesture off.
+  void SetMachineCycler(MachineCycler *cycler) { _machineCycler = cycler; }
+
   // =======================================================================================
   // The clock
   // =======================================================================================
@@ -234,8 +238,17 @@ public:
         continue;
       }
 
-      m->OnNoteEntry((uint8_t)step, in.note, in.velocity);
-      MarkConsumedIndex((uint8_t)(IDX_STEP + step));
+      // firstOfHold is true for the first note of one hold of that button. UI marks the
+      // button as used after a successful write, so the used bit IS that signal.
+      const uint8_t panelIndex  = (uint8_t)(IDX_STEP + step);
+      const bool    firstOfHold = !IsConsumedIndex(panelIndex);
+
+      if (!m->OnNoteEntry((uint8_t)step, in.note, in.velocity, firstOfHold)) {
+        // The machine refused the note. The button keeps its plain release behaviour.
+        // A machine that refuses prints its own reason.
+        continue;
+      }
+      MarkConsumedIndex(panelIndex);
 
       if (trace) {
         Serial.print(F("   note entry: note "));
@@ -245,9 +258,20 @@ public:
         Serial.print(F(" -> channel "));
         Serial.print(_selectedChannelIndex + 1);
         Serial.print(F(" step "));
-        Serial.println(step + 1);
+        Serial.print(step + 1);
+        Serial.println(firstOfHold ? F("  (first of this hold)") : F(""));
       }
     }
+  }
+
+  // Returns true if the operator holds one or more green channel state buttons.
+  // The green button is the modifier of three gestures. This one changes the machine.
+  static bool HoldsEditButton(const PressedButtons &pressed) {
+    for (uint8_t i = 0; i < pressed.count(); i++) {
+      const PressedButton *b = pressed.at(i);
+      if (b != nullptr && b->type == ButtonType::ChannelEditButton) return true;
+    }
+    return false;
   }
 
   // The step button that the operator pressed last and still holds. Returns -1 for none.
@@ -320,6 +344,9 @@ public:
     if (_selectedChannelIndex >= 0 && _machines[_selectedChannelIndex] != nullptr) {
       _machines[_selectedChannelIndex]->Run(now);
     }
+
+    // One flush for the whole pass. Six frames at most, however many LEDs moved.
+    FlushDirtyDigits();
   }
 
   // =======================================================================================
@@ -450,12 +477,34 @@ public:
       const uint8_t before = _ledFb[row][dig[i]];
       if (want[i]) _ledFb[row][dig[i]] |=  mask;
       else         _ledFb[row][dig[i]] &= (uint8_t)~mask;
-      if (_ledFb[row][dig[i]] != before) MaxFlushDigit(dig[i]);   // Send only what changes
+      // 🔑 Mark the digit and send it ONCE at the end of Update(), not here.
+      // One MaxFlushDigit() is a whole 20-byte frame to all ten fins, sent by shiftOut with
+      // noInterrupts() held. Flushing inside this function cost up to THREE frames for each
+      // LED that changed. The drum machine moves 8 playheads on one step, which is 16 LEDs,
+      // so a step cost up to 48 frames and a full repaint of 128 LEDs cost up to 384.
+      // Six frames carry every change of one pass, because there are only six digit
+      // registers. See FlushDirtyDigits().
+      if (_ledFb[row][dig[i]] != before) _dirtyDigits |= (uint8_t)(1 << dig[i]);
     }
   }
 
+
+  // Sends one frame for each digit register that changed in this pass, and nothing for a
+  // register that did not change.
+  // 🔑 There are only SIX digit registers, so six frames carry every LED change of one
+  // pass, however many LEDs moved. Update() calls this once, after the machine has painted.
+  // ⚠️ Any code that paints OUTSIDE Update() must call this itself, or the frame buffer and
+  // the panel disagree until the next pass.
+  void FlushDirtyDigits() {
+    if (_dirtyDigits == 0) return;
+    for (uint8_t d = 0; d < 6; d++) {
+      if ((_dirtyDigits >> d) & 1) MaxFlushDigit(d);
+    }
+    _dirtyDigits = 0;
+  }
   void FlushAllLeds() {
     for (uint8_t d = 0; d < 6; d++) MaxFlushDigit(d);
+    _dirtyDigits = 0;       // Every register has just gone out
   }
 
   void ClearAllLeds() {
@@ -625,6 +674,12 @@ private:
     return n;
   }
 
+  // Returns true if one button is already marked as used, by its panel index.
+  bool IsConsumedIndex(uint8_t index) const {
+    if (index >= BUTTONS) return false;
+    return (_consumed[rowOf(index)] >> columnToBtn(columnOf(index))) & 1;
+  }
+
   // Marks one button as used, by its panel index.
   void MarkConsumedIndex(uint8_t index) {
     if (index >= BUTTONS) return;
@@ -677,6 +732,11 @@ private:
       for (uint8_t btn = 0; btn < COLS; btn++) {
         if (((_stable[row]      >> btn) & 1) == 0) continue;   // Not down
         if (((_longPressed[row] >> btn) & 1) != 0) continue;   // Already fired
+        // A button that a gesture already used gives no long press either. Note entry is
+        // the case that needs this: the operator holds a step button and plays a chord,
+        // which takes longer than LONG_PRESS_MS. Without this line that hold would also
+        // fire the long press and act a second time on the same button.
+        if (((_consumed[row]    >> btn) & 1) != 0) continue;   // Used by a gesture
         const uint8_t index = indexOf(row, btnToColumn(btn));
         if (now - _downAt[index] < LONG_PRESS_MS) continue;
         _longPressed[row] |= ((uint16_t)1 << btn);
@@ -709,6 +769,20 @@ private:
 
     switch (type) {
       case ButtonType::ChannelSelectButton:
+        // Hold a green button, then press a yellow button. Each press puts the NEXT
+        // machine type on the channel of that yellow button, and it selects the channel.
+        // The grid then shows the new machine at once.
+        // ⚠️ The press COMMITS the machine. The docs ask for a preview that the release of
+        // the green button commits. The human asked for a commit on each press, 2026-12-12.
+        // ⚠️ A long press cycles one time too, and it does NOT change the mode. Without
+        // that rule a press held past LONG_PRESS_MS would change the mode instead.
+        // ❓ No document says which channel acts when the two buttons are in different
+        // columns. This code takes the channel of the YELLOW button.
+        if (HoldsEditButton(pressed) && _machineCycler != nullptr) {
+          _machineCycler->CycleMachine(local);
+          SelectChannel(local);
+          return;
+        }
         if (longPress) ToggleMode(local);
         SelectChannel(local);
         return;
@@ -798,7 +872,8 @@ private:
   // Fields
   // =======================================================================================
 
-  UiMonitor         *_monitor = nullptr;
+  UiMonitor         *_monitor       = nullptr;
+  MachineCycler     *_machineCycler = nullptr;
   // The clock. _pulseIntervalMicros starts at the 120 BPM value, 60e6 / (120 x 24).
   uint32_t _pulseIntervalMicros = 20833;
   uint32_t _lastPulseMicros     = 0;
@@ -806,6 +881,9 @@ private:
 
   // The frame buffer. Index it as [fin][DIG 0 to 5]. Each value is a SEG bitmask.
   uint8_t _ledFb[ROWS][6] = {};
+
+  // One bit for each digit register that changed since the last flush. Bit d is DIG_d.
+  uint8_t _dirtyDigits = 0;
   uint8_t _intensity = 0x04;
 
   int8_t        _selectedChannelIndex = -1;  // -1 means that no channel is selected

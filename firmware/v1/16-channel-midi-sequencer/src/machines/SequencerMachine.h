@@ -187,9 +187,13 @@ public:
   // so the newest note is always last.
   // ⚠️ The docs also give LENGTH to this gesture. This function does not capture it,
   // because a length needs the time that the key stays down. ❓ Not implemented.
-  void OnNoteEntry(uint8_t stepIndex, uint8_t note, uint8_t velocity) override {
-    if (_channel == nullptr || stepIndex >= Models::CHANNEL_STEPS) return;
-    if (note > 127) return;
+  // ⚠️ firstOfHold has no effect on this machine. A note always merges with the notes that
+  // the step already holds, which is the rule the documents give for this machine.
+  bool OnNoteEntry(uint8_t stepIndex, uint8_t note, uint8_t velocity,
+                   bool firstOfHold) override {
+    (void)firstOfHold;
+    if (_channel == nullptr || stepIndex >= Models::CHANNEL_STEPS) return false;
+    if (note > 127) return false;
 
     Models::Step &step = _channel->Steps[stepIndex];
     const uint8_t none = Models::STEP_VALUE_NONE;
@@ -208,6 +212,7 @@ public:
     if (velocity > 0) step.Volume = velocity;
     step.State         = true;
     _selectedStepIndex = (int8_t)stepIndex;
+    return true;
   }
   // The step that the encoders edit. A value of -1 means that no step is selected.
   int8_t SelectedStepIndex() const { return _selectedStepIndex; }

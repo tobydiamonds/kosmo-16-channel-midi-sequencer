@@ -57,6 +57,20 @@ enum Colour : uint8_t {
   COL_BLUE = 4, COL_MAGENTA = 5, COL_CYAN = 6, COL_WHITE = 7,
 };
 
+// ---- the machine cycler -----------------------------------------------------------------
+// A machine cycler puts the next machine type on one channel. UI calls it for the gesture
+// "hold a green button, then press a yellow button".
+// UI cannot do this itself. The sketch owns the machine objects, and UI holds pointers to
+// them. This interface keeps that ownership and still lets UI drive the gesture.
+class MachineCycler {
+public:
+  virtual ~MachineCycler() {}
+
+  // Puts the next machine type on this channel. channelIndex is 0 to 15.
+  // The cycler creates the machine and gives it to UI.
+  virtual void CycleMachine(uint8_t channelIndex) = 0;
+};
+
 // ---- the monitor ------------------------------------------------------------------------
 // A monitor watches every button event. UI calls the monitor and then acts on the event.
 // The sketch uses one to print the events on the serial port.

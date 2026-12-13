@@ -104,8 +104,20 @@ public:
   // The operator holds a step button and strikes a key on the MIDI IN port.
   // UI finds the held step and it calls this function for each note-on.
   // A step holds up to four notes. A fifth note replaces the first.
-  virtual void OnNoteEntry(uint8_t stepIndex, uint8_t note, uint8_t velocity) {
-    (void)stepIndex; (void)note; (void)velocity;
+  //
+  // firstOfHold is true for the FIRST note of one hold of that button, and false for every
+  // later note of the same hold. UI reads it from its own used-button bitmap. A machine
+  // that replaces the notes of a gesture needs it, because a machine sees no press event.
+  //
+  // RETURNS true when the machine wrote the note. UI then marks the held step button as
+  // used, so its release gives no event.
+  // RETURNS false when the machine refused the note. The button then keeps its plain
+  // release behaviour. A machine that refuses prints the reason when the raw MIDI monitor
+  // is on.
+  virtual bool OnNoteEntry(uint8_t stepIndex, uint8_t note, uint8_t velocity,
+                           bool firstOfHold) {
+    (void)stepIndex; (void)note; (void)velocity; (void)firstOfHold;
+    return false;
   }
 
   // Repaint() asks a machine to paint every step LED on its next Run(), and not only the
