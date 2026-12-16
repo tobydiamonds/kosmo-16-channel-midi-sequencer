@@ -20,6 +20,7 @@
 //   6  Bench chords on the selected channel, and enable its output
 //   7  Bench drone on the selected channel, and enable its output
 //   m  Raw MIDI IN monitor on or off, which prints every byte on DIN IN
+//   h  USB host monitor on or off, and print each USB host slot
 //   i  Print the state of the panel, the clock and each channel
 //   s  Print the raw button state of each row
 //   d  Print the selected channel: lastStep, mode, playhead, and each active step
@@ -306,6 +307,31 @@ static void info() {
   Serial.println(Midi::MidiController::Instance().NoteInOverflows());
   Serial.println(F("  To write notes: hold a step button on a channel in Edit mode, then"));
   Serial.println(F("  strike up to four keys. A fifth note drops the first."));
+
+  {
+    Midi::MidiController &midi = Midi::MidiController::Instance();
+    Serial.println(F("--- usb host ---"));
+    Serial.print(F("  devices="));
+    Serial.print(midi.UsbDeviceCount());
+    Serial.print(F(" of "));
+    Serial.print(Midi::USB_SLOTS);
+    Serial.print(F("  messages read="));
+    Serial.print(midi.UsbInMessages());
+    Serial.print(F("  monitor="));
+    Serial.println(midi.UsbMonitor() ? F("on") : F("off"));
+    midi.PrintUsbSlots();
+    if (midi.UsbDeviceCount() == 0) {
+      Serial.println(F("  No device. Check these, cheapest first:"));
+      Serial.println(F("   1. Is the hub powered? A lit device proves the +5 V wire only."));
+      Serial.println(F("   2. Are D+ and D- swapped? Swap J20 pad 2 and pad 3. No damage."));
+      Serial.println(F("   3. Is GND common between the hub and the host header?"));
+      Serial.println(F("   4. Is the device a MIDI class device? Only MIDI class enumerates"));
+      Serial.println(F("      into a slot here. A HID-only controller does not."));
+    } else {
+      Serial.println(F("  A device in a slot proves D+ and D- in both directions."));
+      Serial.println(F("  Send 'h' to print each message. USB host feeds no step and no clock."));
+    }
+  }
 
   Serial.println(F("--- panel ---"));
   Serial.print(F("  rows="));        Serial.print(UI::ROWS);
@@ -1021,6 +1047,25 @@ static void handleChar(char ch) {
         Serial.println(F("  Every byte on DIN IN now prints as hex."));
         Serial.println(F("  Play a key. Many keyboards also send FE every 300 ms with no"));
         Serial.println(F("  key pressed, which alone proves the input chain works."));
+      }
+      break;
+    }
+    case 'h': {
+      Midi::MidiController &midi = Midi::MidiController::Instance();
+      midi.SetUsbMonitor(!midi.UsbMonitor());
+      Serial.print(F("The USB host monitor is "));
+      Serial.println(midi.UsbMonitor() ? F("on.") : F("off."));
+      Serial.print(F("  devices now: "));
+      Serial.print(midi.UsbDeviceCount());
+      Serial.print(F(" of "));
+      Serial.println(Midi::USB_SLOTS);
+      midi.PrintUsbSlots();
+      Serial.print(F("  messages read since boot: "));
+      Serial.println(midi.UsbInMessages());
+      if (midi.UsbMonitor()) {
+        Serial.println(F("  Every USB host MIDI message now prints."));
+        Serial.println(F("  ⚠️ This is diagnostic only. USB host feeds no step and no clock."));
+        Serial.println(F("  A slot with a device already proves D+ and D-."));
       }
       break;
     }

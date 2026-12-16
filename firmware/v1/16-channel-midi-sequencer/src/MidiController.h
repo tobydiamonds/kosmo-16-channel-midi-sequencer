@@ -77,7 +77,56 @@ public:
   // Services the USB host. Call this function from loop() each time.
   void Update() {
     usbHost.Task();
+    PollUsb();
     PollDin();
+  }
+
+  // ---- the USB host monitor ----------------------------------------------------------------
+  // This is a DIAGNOSTIC path only. It proves that the D+ and D- pair of the host header
+  // works. It does NOT route anything: USB host is not a note entry source and not a clock
+  // source, so a key played on a USB keyboard still changes no step.
+  //
+  // Two separate facts come out of it:
+  //   1. ENUMERATION. A device that appears in a slot has completed control transfers on
+  //      D+ and D-, in both directions. That alone proves the data pair.
+  //      ⚠️ Power on the device proves only the +5 V wire. A hub powers every port whether
+  //      or not D+ and D- are connected at all.
+  //   2. DATA. Each message that arrives raises UsbInMessages().
+  //
+  // What the output tells you:
+  //   No slot at all        — D+ or D- is open or swapped, or the hub did not enumerate.
+  //   A slot, no messages   — the pair works. The device sends nothing, or it sends on a
+  //                           cable number this object does not claim.
+  //   Messages              — the whole host path works.
+  void SetUsbMonitor(bool on) { _usbMonitor = on; }
+  bool UsbMonitor() const     { return _usbMonitor; }
+
+  // The count of USB host MIDI messages read since boot, of every kind.
+  uint32_t UsbInMessages() const { return _usbInMessages; }
+
+  // True when a MIDI device holds this slot. The slot is 0 to USB_SLOTS - 1.
+  bool UsbSlotPresent(uint8_t slot) const {
+    if (slot >= USB_SLOTS) return false;
+    return (bool)*usbSlot[slot];
+  }
+
+  // The count of slots that hold a device.
+  uint8_t UsbDeviceCount() const {
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < USB_SLOTS; i++) if (UsbSlotPresent(i)) n++;
+    return n;
+  }
+
+  // Prints one line for each USB host slot.
+  void PrintUsbSlots() {
+    for (uint8_t i = 0; i < USB_SLOTS; i++) {
+      Serial.print(F("  slot "));
+      Serial.print(i + 1);
+      Serial.print(F(": "));
+      if (!UsbSlotPresent(i)) { Serial.println(F("empty")); continue; }
+      printUsbIdentity(i);
+      Serial.println();
+    }
   }
 
   // =======================================================================================
@@ -321,6 +370,98 @@ private:
 
   uint32_t _rawInBytes = 0;
   bool     _rawMonitor = false;
+
+  bool     _usbPresent[USB_SLOTS] = {};
+  uint32_t _usbInMessages         = 0;
+  bool     _usbMonitor            = false;
+
+  // Reads every USB host slot. It prints each arrival and each removal, and it drains the
+  // receive queue of each device. The drain is NOT optional: a queue that fills stalls the
+  // device. The messages go nowhere else.
+  void PollUsb() {
+    for (uint8_t i = 0; i < USB_SLOTS; i++) {
+      const bool present = (bool)*usbSlot[i];
+      if (present != _usbPresent[i]) {
+        _usbPresent[i] = present;
+        Serial.print(F("USB HOST slot "));
+        Serial.print(i + 1);
+        if (present) {
+          Serial.print(F(": device found  "));
+          printUsbIdentity(i);
+          Serial.println();
+          Serial.println(F("  D+ and D- both work. Enumeration needs the pair."));
+        } else {
+          Serial.println(F(": device removed."));
+        }
+      }
+      if (!present) continue;
+      while (usbSlot[i]->read()) {
+        _usbInMessages++;
+        if (_usbMonitor) printUsbMessage(i);
+      }
+    }
+  }
+
+  // Prints the vendor, the product and the name of one slot.
+  // ⚠️ The name string arrives asynchronously, so it can be empty on the first print.
+  void printUsbIdentity(uint8_t slot) {
+    Serial.print(F("VID:PID "));
+    printHex16(usbSlot[slot]->idVendor());
+    Serial.print(':');
+    printHex16(usbSlot[slot]->idProduct());
+    const uint8_t *name = usbSlot[slot]->product();
+    if (name != nullptr && *name != 0) {
+      Serial.print(F("  \""));
+      Serial.print((const char *)name);
+      Serial.print('"');
+    }
+  }
+
+  // Prints one received USB host MIDI message.
+  void printUsbMessage(uint8_t slot) {
+    const uint8_t type = usbSlot[slot]->getType();
+    Serial.print(F("USB"));
+    Serial.print(slot + 1);
+    Serial.print(F(" cable "));
+    Serial.print(usbSlot[slot]->getCable());
+    Serial.print(' ');
+    printHex8(type);
+    Serial.print(' ');
+    switch (type) {
+      case 0x80: Serial.print(F("note off")); break;
+      case 0x90: Serial.print(F("note on ")); break;
+      case 0xA0: Serial.print(F("poly at ")); break;
+      case 0xB0: Serial.print(F("cc      ")); break;
+      case 0xC0: Serial.print(F("program ")); break;
+      case 0xD0: Serial.print(F("chan at ")); break;
+      case 0xE0: Serial.print(F("bend    ")); break;
+      case 0xF8: Serial.print(F("clock   ")); break;
+      case 0xFA: Serial.print(F("start   ")); break;
+      case 0xFB: Serial.print(F("continue")); break;
+      case 0xFC: Serial.print(F("stop    ")); break;
+      case 0xFE: Serial.print(F("sensing ")); break;
+      default:   Serial.print(F("other   ")); break;
+    }
+    if (type < 0xF0) {
+      Serial.print(F("  ch "));
+      Serial.print(usbSlot[slot]->getChannel());
+      Serial.print(F("  d1 "));
+      Serial.print(usbSlot[slot]->getData1());
+      Serial.print(F("  d2 "));
+      Serial.print(usbSlot[slot]->getData2());
+    }
+    Serial.println();
+  }
+
+  void printHex8(uint8_t v) {
+    if (v < 0x10) Serial.print('0');
+    Serial.print(v, HEX);
+  }
+
+  void printHex16(uint16_t v) {
+    printHex8((uint8_t)(v >> 8));
+    printHex8((uint8_t)(v & 0xFF));
+  }
 
   // Prints one received byte. A status byte starts a new line.
   void printInByte(uint8_t b) {
